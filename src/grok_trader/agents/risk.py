@@ -9,12 +9,16 @@
 
 from __future__ import annotations
 
+import math
+
 from ..data import last_bar_time
 from ..state import iso
 from .base import Agent
 
 
 def throttle(drawdown: float, max_dd: float) -> float:
+    if not math.isfinite(drawdown) or not math.isfinite(max_dd):
+        return 0.0
     return max(0.0, 1.0 - drawdown / max_dd) if max_dd > 0 else 1.0
 
 
@@ -38,18 +42,46 @@ class RiskOfficer(Agent):
         positions = broker.positions()
         symbols = sorted(set(targets) | set(positions))
         bars = {sym: self.desk.bars(sym) for sym in symbols}
-        prices = {sym: self.desk.price(sym) for sym in symbols}
-        equity = broker.equity(prices)
-        history = [h["equity"] for h in broker.equity_history()] + [equity]
+        raw_prices = {sym: float(self.desk.price(sym)) for sym in symbols}
+        prices = {sym: px for sym, px in raw_prices.items() if math.isfinite(px) and px > 0}
+        try:
+            equity = broker.equity(prices)
+        except ValueError as exc:
+            msg = f"KILL: invalid broker state ({exc})"
+            if not self.board.killed():
+                self.board.kill(msg)
+            self._event(self.name, "limit", msg)
+            raise
+        if not (math.isfinite(equity) and equity > 0):
+            msg = f"KILL: invalid equity {equity!r}"
+            if not self.board.killed():
+                self.board.kill(msg)
+            self._event(self.name, "limit", msg)
+            raise ValueError(msg)
+        raw_hist = [h for h in broker.equity_history() if isinstance(h.get("equity"), (int, float)) and math.isfinite(h["equity"])]
+        history = [h["equity"] for h in raw_hist] + [equity]
         peak = max(history)
         drawdown = 1.0 - equity / peak if peak > 0 else 0.0
         today = iso(self.desk.now())[:10]
-        prior = [h for h in broker.equity_history() if h["at"][:10] < today]
+        prior = [h for h in raw_hist if h["at"][:10] < today]
         day_start = prior[-1]["equity"] if prior else history[0]
         day_pnl = equity / day_start - 1.0 if day_start > 0 else 0.0
-        current = {sym: positions.get(sym, 0.0) * prices[sym] / equity if equity > 0 else 0.0 for sym in symbols}
+        if not (math.isfinite(drawdown) and math.isfinite(day_pnl)):
+            msg = f"KILL: non-finite risk metric drawdown={drawdown!r}, day_pnl={day_pnl!r}"
+            if not self.board.killed():
+                self.board.kill(msg)
+            self._event(self.name, "limit", msg)
+            raise ValueError(msg)
+        current = {
+            sym: positions.get(sym, 0.0) * prices[sym] / equity if (equity > 0 and sym in prices) else 0.0
+            for sym in symbols
+        }
 
         flags: list[str] = []
+        for sym in symbols:
+            if sym not in prices:
+                targets[sym] = 0.0
+                flags.append(f"{sym} invalid price {raw_prices[sym]!r}, target zeroed")
         m = throttle(drawdown, r.max_drawdown)
         if drawdown >= r.max_drawdown and not self.board.killed():
             self.board.kill(f"drawdown {drawdown:.1%} hit the {r.max_drawdown:.0%} limit")
